@@ -510,8 +510,14 @@ SurfaceFlinger::SurfaceFlinger(Factory& factory, SkipInitializationTag)
         mEmulatedDisplayDensity(getDensityFromProperty("qemu.sf.lcd_density", false)),
         mInternalDisplayDensity(
                 getDensityFromProperty("ro.sf.lcd_density", !mEmulatedDisplayDensity)),
-        mPowerAdvisor(std::make_unique<
-                      adpf::impl::PowerAdvisor>([this] { disableExpensiveRendering(); },
+        mPowerAdvisor(std::make_unique<adpf::impl::PowerAdvisor>(
+                [this] {
+                    if (FlagManager::getInstance().main_thread_idle_timer()) {
+                        mScheduler->schedule([this] { disableExpensiveRendering(); }).wait();
+                    } else {
+                        disableExpensiveRendering();
+                    }
+                },
                                                 [this](int32_t id) REQUIRES(
                                                         kMainThreadContext) -> int32_t {
                                                     if (const auto* state =
@@ -1985,12 +1991,17 @@ void SurfaceFlinger::disableExpensiveRendering() {
     auto task = [=, this]() {
         ftl::FakeGuard guard(mStateLock);
         SFTRACE_NAME(whence);
+        // A newer composite asked for it again and re-armed the expiry timer
+        if (mPowerAdvisor->isExpensiveRenderingHeld()) {
+            return;
+        }
         if (mPowerAdvisor->isUsingExpensiveRendering()) {
             for (const auto& [_, display] : mDisplays) {
                 constexpr bool kDisable = false;
                 mPowerAdvisor->setExpensiveRenderingExpected(display->getId(), kDisable);
             }
         }
+        mPowerAdvisor->expireExpensiveRendering();
     };
 
     if (FlagManager::getInstance().main_thread_idle_timer()) {
