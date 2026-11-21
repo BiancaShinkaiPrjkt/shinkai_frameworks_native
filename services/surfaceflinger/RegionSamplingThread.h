@@ -107,7 +107,8 @@ private:
     void checkForStaleLuma();
 
     void captureSample(uint64_t contentGeneration);
-    void retryAfterFailedCapture();
+    void retryAfterFailedCapture(uint64_t contentGeneration);
+    void resetRetryState();
     void threadMain();
 
     SurfaceFlinger& mFlinger;
@@ -125,9 +126,12 @@ private:
     std::chrono::steady_clock::time_point mLastSampleTime GUARDED_BY(mThreadControlMutex);
 
     static constexpr uint64_t kNoGeneration = UINT64_MAX;
+    static constexpr uint32_t kMaxCaptureRetries = 3;
     // Content generation of the sample being captured, and of the last delivered one
     std::atomic<uint64_t> mRequestedGeneration = kNoGeneration;
     std::atomic<uint64_t> mSampledGeneration = kNoGeneration;
+    uint64_t mRetryGeneration GUARDED_BY(mThreadControlMutex) = kNoGeneration;
+    uint32_t mFailedCaptureRetries GUARDED_BY(mThreadControlMutex) = 0;
 
     std::mutex mSamplingMutex;
     std::unordered_map<wp<IBinder>, Descriptor, WpHash> mDescriptors GUARDED_BY(mSamplingMutex);

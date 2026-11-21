@@ -137,6 +137,7 @@ void RegionSamplingThread::addListener(const Rect& samplingArea, uint32_t stopLa
         // A new listener needs a sample even if the content did not change
         mSampledGeneration = kNoGeneration;
     }
+    resetRetryState();
     mFlinger.scheduleSample();
 }
 
@@ -217,14 +218,33 @@ void RegionSamplingThread::doSample(
 
     mIdleTimer.reset();
 
+    if (contentGeneration != mRetryGeneration) {
+        mRetryGeneration = contentGeneration;
+        mFailedCaptureRetries = 0;
+    }
+
     mRequestedGeneration = contentGeneration;
     mSampleRequested = true;
     mCondition.notify_one();
 }
 
-// Keeps the request pending so the idle timer samples again
-void RegionSamplingThread::retryAfterFailedCapture() {
+void RegionSamplingThread::resetRetryState() {
     std::lock_guard lock(mThreadControlMutex);
+    mRetryGeneration = kNoGeneration;
+    mFailedCaptureRetries = 0;
+}
+
+// Keeps the request pending so the idle timer samples again, bounded per content generation
+void RegionSamplingThread::retryAfterFailedCapture(uint64_t contentGeneration) {
+    std::lock_guard lock(mThreadControlMutex);
+    if (contentGeneration != mRetryGeneration) {
+        mRetryGeneration = contentGeneration;
+        mFailedCaptureRetries = 0;
+    }
+    if (mFailedCaptureRetries >= kMaxCaptureRetries) {
+        return;
+    }
+    ++mFailedCaptureRetries;
     if (!mSampleRequestTime.has_value()) {
         mSampleRequestTime = std::chrono::steady_clock::now();
     }
@@ -382,16 +402,19 @@ void RegionSamplingThread::captureSample(uint64_t contentGeneration) {
                            .debugName = "RegionSampling"};
 
     std::vector<std::pair<Layer*, sp<LayerFE>>> layers;
-    if (!mFlinger.setScreenshotSnapshotsAndDisplayState(screenshotArgs,
-                                                        static_cast<ui::PixelFormat>(
-                                                                buffer->getPixelFormat()))
-                 .has_value()) {
-        retryAfterFailedCapture();
+    auto screenshotState = mFlinger.setScreenshotSnapshotsAndDisplayState(
+            screenshotArgs, static_cast<ui::PixelFormat>(buffer->getPixelFormat()));
+    if (!screenshotState.has_value()) {
+        // If the front internal display is absent (NAME_NOT_FOUND), wait for the next
+        // display/content change instead of spinning the idle retry timer.
+        if (screenshotState.error() != NAME_NOT_FOUND) {
+            retryAfterFailedCapture(contentGeneration);
+        }
         return;
     }
     FenceResult fenceResult = mFlinger.captureScreenshot(screenshotArgs, buffer, nullptr).get();
     if (!fenceResult.ok() || fenceResult.value()->waitForever(LOG_TAG) != OK) {
-        retryAfterFailedCapture();
+        retryAfterFailedCapture(contentGeneration);
         return;
     }
 
@@ -408,7 +431,7 @@ void RegionSamplingThread::captureSample(uint64_t contentGeneration) {
     if (lumas.size() != activeDescriptors.size()) {
         ALOGW("collected %zu median luma values for %zu descriptors", lumas.size(),
               activeDescriptors.size());
-        retryAfterFailedCapture();
+        retryAfterFailedCapture(contentGeneration);
         return;
     }
 
@@ -420,6 +443,7 @@ void RegionSamplingThread::captureSample(uint64_t contentGeneration) {
     if (!activeDescriptors.empty()) {
         mSampledGeneration = contentGeneration;
     }
+    resetRetryState();
 
     mCachedBuffer = buffer;
     SFTRACE_INT(lumaSamplingStepTag, static_cast<int>(samplingStep::noWorkNeeded));
