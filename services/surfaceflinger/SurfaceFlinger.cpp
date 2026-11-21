@@ -9207,6 +9207,8 @@ status_t SurfaceFlinger::setDesiredDisplayModeSpecs(
     }
 
     auto future = mScheduler->schedule([=, this]() FTL_FAKE_GUARD(kMainThreadContext) -> status_t {
+        std::vector<sp<DisplayDevice>> updatedDisplays;
+        updatedDisplays.reserve(perDisplaySpecs.size());
         status_t status = NO_ERROR;
         for (const auto& specs : perDisplaySpecs) {
             const auto display =
@@ -9232,19 +9234,19 @@ status_t SurfaceFlinger::setDesiredDisplayModeSpecs(
                 ALOGW("Attempt to set desired display modes failed for display: %s",
                       to_string(display->getId()).c_str());
                 break;
-            } else if (FlagManager::getInstance().configure_work_duration()) {
-                updateWorkDuration(display, specs);
             }
+            updatedDisplays.push_back(display);
         }
 
         if (status != NO_ERROR) {
             // Clean up any request that was successfully queued.
-            for (const auto& specs : perDisplaySpecs) {
-                const auto display =
-                        FTL_FAKE_GUARD(mStateLock, getDisplayDeviceLocked(specs.displayToken));
-                if (display) {
-                    mDisplayModeController.clearDesiredMode(display->getPhysicalId());
-                }
+            for (const auto& display : updatedDisplays) {
+                mDisplayModeController.clearDesiredMode(display->getPhysicalId());
+            }
+        } else if (FlagManager::getInstance().configure_work_duration()) {
+            // Publish the new durations only after every display accepts its mode policy.
+            for (size_t i = 0; i < updatedDisplays.size(); ++i) {
+                updateWorkDuration(updatedDisplays[i], perDisplaySpecs[i]);
             }
         }
 
