@@ -56,11 +56,19 @@ protected:
 class TestableWorkDurationWithFpsOverrides : public impl::WorkDuration {
 public:
     TestableWorkDurationWithFpsOverrides(Fps currentFps, nsecs_t sfDuration, nsecs_t appDuration,
-                                         nsecs_t sfEarlyDuration, nsecs_t appEarlyDuration,
-                                         nsecs_t sfEarlyGlDuration, nsecs_t appEarlyGlDuration,
+                                         std::optional<nsecs_t> sfEarlyDuration,
+                                         std::optional<nsecs_t> appEarlyDuration,
+                                         std::optional<nsecs_t> sfEarlyGlDuration,
+                                         std::optional<nsecs_t> appEarlyGlDuration,
                                          impl::DurationOverrides overrides)
           : impl::WorkDuration(currentFps, sfDuration, appDuration, sfEarlyDuration,
                                appEarlyDuration, sfEarlyGlDuration, appEarlyGlDuration, 0),
+            mOverrides(std::move(overrides)) {}
+
+    TestableWorkDurationWithFpsOverrides(Fps currentFps, Duration minSfDuration,
+                                        Duration maxSfDuration, Duration appDuration,
+                                        impl::DurationOverrides overrides)
+          : impl::WorkDuration(currentFps, minSfDuration, maxSfDuration, appDuration),
             mOverrides(std::move(overrides)) {}
 
 protected:
@@ -253,6 +261,31 @@ TEST_F(WorkDurationTest, getConfigsForRefreshRate_perFpsOverrides) {
     // 24 Hz matches exactly, and 10 Hz uses the closest override (24 Hz).
     EXPECT_EQ(workDuration.getConfigsForRefreshRate(24_Hz).late.sfWorkDuration, 16'666'666ns);
     EXPECT_EQ(workDuration.getConfigsForRefreshRate(10_Hz).late.sfWorkDuration, 16'666'666ns);
+}
+
+TEST_F(WorkDurationTest, unspecifiedEarlyDurationsInheritLateOverrides) {
+    const TestableWorkDurationWithFpsOverrides workDuration(
+            60_Hz, 10'500'000, 20'500'000, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+            {{"debug.sf.late.sf.duration", {{60, 15'666'666}}},
+             {"debug.sf.late.app.duration", {{60, 8'000'000}}}});
+
+    const auto offsets = workDuration.getCurrentConfigs();
+    EXPECT_EQ(offsets.early.sfWorkDuration, 15'666'666ns);
+    EXPECT_EQ(offsets.early.appWorkDuration, 8'000'000ns);
+    EXPECT_EQ(offsets.earlyGpu.sfWorkDuration, 15'666'666ns);
+    EXPECT_EQ(offsets.earlyGpu.appWorkDuration, 8'000'000ns);
+}
+
+TEST_F(WorkDurationTest, programmaticDurationsTakePrecedence) {
+    const TestableWorkDurationWithFpsOverrides workDuration(
+            60_Hz, Duration::fromNs(10'500'000), Duration::fromNs(20'500'000),
+            Duration::fromNs(16'000'000),
+            {{"debug.sf.late.sf.duration", {{60, 15'666'666}}},
+             {"debug.sf.earlyGl.app.duration", {{60, 8'000'000}}}});
+
+    const auto offsets = workDuration.getCurrentConfigs();
+    EXPECT_EQ(offsets.late.sfWorkDuration, 10'500'000ns);
+    EXPECT_EQ(offsets.earlyGpu.appWorkDuration, 16'000'000ns);
 }
 
 TEST_F(WorkDurationTest, getConfigsForRefreshRate_closestFpsOverrides) {

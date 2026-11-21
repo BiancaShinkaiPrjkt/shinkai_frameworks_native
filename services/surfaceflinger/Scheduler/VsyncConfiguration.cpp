@@ -360,7 +360,7 @@ DurationOverrides WorkDuration::getDurationOverrides() const {
 
 VsyncConfigSet WorkDuration::constructOffsets(nsecs_t vsyncDuration) const {
     // Read the overrides only when the offsets are constructed, i.e. once per refresh rate.
-    const auto overrides = getDurationOverrides();
+    const auto overrides = mUsePropertyOverrides ? getDurationOverrides() : DurationOverrides{};
     const auto fps = Fps::fromPeriodNsecs(vsyncDuration);
 
     const auto duration = [&](const char* propertyName, nsecs_t fallbackDuration) {
@@ -377,16 +377,18 @@ VsyncConfigSet WorkDuration::constructOffsets(nsecs_t vsyncDuration) const {
                               : std::chrono::nanoseconds(duration);
     };
 
-    const auto sfEarlyDuration =
-            sfDurationFixup(duration("debug.sf.early.sf.duration", mSfEarlyDuration));
-    const auto appEarlyDuration =
-            appDurationFixup(duration("debug.sf.early.app.duration", mAppEarlyDuration));
-    const auto sfEarlyGpuDuration =
-            sfDurationFixup(duration("debug.sf.earlyGl.sf.duration", mSfEarlyGpuDuration));
-    const auto appEarlyGpuDuration =
-            appDurationFixup(duration("debug.sf.earlyGl.app.duration", mAppEarlyGpuDuration));
-    const auto sfDuration = sfDurationFixup(duration("debug.sf.late.sf.duration", mSfDuration));
-    const auto appDuration = appDurationFixup(duration("debug.sf.late.app.duration", mAppDuration));
+    const auto lateSf = duration("debug.sf.late.sf.duration", mSfDuration);
+    const auto lateApp = duration("debug.sf.late.app.duration", mAppDuration);
+    const auto sfEarlyDuration = sfDurationFixup(
+            duration("debug.sf.early.sf.duration", mSfEarlyDuration.value_or(lateSf)));
+    const auto appEarlyDuration = appDurationFixup(
+            duration("debug.sf.early.app.duration", mAppEarlyDuration.value_or(lateApp)));
+    const auto sfEarlyGpuDuration = sfDurationFixup(
+            duration("debug.sf.earlyGl.sf.duration", mSfEarlyGpuDuration.value_or(lateSf)));
+    const auto appEarlyGpuDuration = appDurationFixup(
+            duration("debug.sf.earlyGl.app.duration", mAppEarlyGpuDuration.value_or(lateApp)));
+    const auto sfDuration = sfDurationFixup(lateSf);
+    const auto appDuration = appDurationFixup(lateApp);
 
     return {
             .early =
@@ -438,14 +440,10 @@ VsyncConfigSet WorkDuration::constructOffsets(nsecs_t vsyncDuration) const {
 WorkDuration::WorkDuration(Fps currentRefreshRate)
       : WorkDuration(currentRefreshRate, getProperty("debug.sf.late.sf.duration").value_or(-1),
                      getProperty("debug.sf.late.app.duration").value_or(-1),
-                     getProperty("debug.sf.early.sf.duration")
-                             .value_or(getProperty("debug.sf.late.sf.duration").value_or(-1)),
-                     getProperty("debug.sf.early.app.duration")
-                             .value_or(getProperty("debug.sf.late.app.duration").value_or(-1)),
-                     getProperty("debug.sf.earlyGl.sf.duration")
-                             .value_or(getProperty("debug.sf.late.sf.duration").value_or(-1)),
-                     getProperty("debug.sf.earlyGl.app.duration")
-                             .value_or(getProperty("debug.sf.late.app.duration").value_or(-1)),
+                     getProperty("debug.sf.early.sf.duration"),
+                     getProperty("debug.sf.early.app.duration"),
+                     getProperty("debug.sf.earlyGl.sf.duration"),
+                     getProperty("debug.sf.earlyGl.app.duration"),
                      getProperty("debug.sf.hwc.min.duration").value_or(0)) {
     validateSysprops();
 }
@@ -459,12 +457,15 @@ WorkDuration::WorkDuration(Fps currentRefreshRate, Duration minSfDuration, Durat
                      /*appEarlyDuration*/ appDuration.ns(),
                      /*sfEarlyGpuDuration*/ maxSfDuration.ns(),
                      /*appEarlyGpuDuration*/ appDuration.ns(),
-                     /*hwcMinWorkDuration*/ 0) {}
+                     /*hwcMinWorkDuration*/ 0,
+                     /*usePropertyOverrides*/ false) {}
 
 WorkDuration::WorkDuration(Fps currentRefreshRate, nsecs_t sfDuration, nsecs_t appDuration,
-                           nsecs_t sfEarlyDuration, nsecs_t appEarlyDuration,
-                           nsecs_t sfEarlyGpuDuration, nsecs_t appEarlyGpuDuration,
-                           nsecs_t hwcMinWorkDuration)
+                           std::optional<nsecs_t> sfEarlyDuration,
+                           std::optional<nsecs_t> appEarlyDuration,
+                           std::optional<nsecs_t> sfEarlyGpuDuration,
+                           std::optional<nsecs_t> appEarlyGpuDuration,
+                           nsecs_t hwcMinWorkDuration, bool usePropertyOverrides)
       : VsyncConfiguration(currentRefreshRate),
         mSfDuration(sfDuration),
         mAppDuration(appDuration),
@@ -472,6 +473,7 @@ WorkDuration::WorkDuration(Fps currentRefreshRate, nsecs_t sfDuration, nsecs_t a
         mAppEarlyDuration(appEarlyDuration),
         mSfEarlyGpuDuration(sfEarlyGpuDuration),
         mAppEarlyGpuDuration(appEarlyGpuDuration),
-        mHwcMinWorkDuration(hwcMinWorkDuration) {}
+        mHwcMinWorkDuration(hwcMinWorkDuration),
+        mUsePropertyOverrides(usePropertyOverrides) {}
 
 } // namespace android::scheduler::impl

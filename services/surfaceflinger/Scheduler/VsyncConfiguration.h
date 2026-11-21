@@ -153,10 +153,11 @@ public:
                  Duration appDuration);
 
 protected:
-    // Used for unit tests
-    WorkDuration(Fps currentFps, nsecs_t sfDuration, nsecs_t appDuration, nsecs_t sfEarlyDuration,
-                 nsecs_t appEarlyDuration, nsecs_t sfEarlyGpuDuration, nsecs_t appEarlyGpuDuration,
-                 nsecs_t hwcMinWorkDuration);
+    WorkDuration(Fps currentFps, nsecs_t sfDuration, nsecs_t appDuration,
+                 std::optional<nsecs_t> sfEarlyDuration, std::optional<nsecs_t> appEarlyDuration,
+                 std::optional<nsecs_t> sfEarlyGpuDuration,
+                 std::optional<nsecs_t> appEarlyGpuDuration, nsecs_t hwcMinWorkDuration,
+                 bool usePropertyOverrides = true);
 
     // Reads the durations set for individual refresh rates via "<property>.<fps>" properties.
     // Called when the offsets for a refresh rate are constructed, i.e. once per refresh rate.
@@ -169,13 +170,13 @@ private:
     const nsecs_t mSfDuration;
     const nsecs_t mAppDuration;
 
-    const nsecs_t mSfEarlyDuration;
-    const nsecs_t mAppEarlyDuration;
-
-    const nsecs_t mSfEarlyGpuDuration;
-    const nsecs_t mAppEarlyGpuDuration;
+    const std::optional<nsecs_t> mSfEarlyDuration;
+    const std::optional<nsecs_t> mAppEarlyDuration;
+    const std::optional<nsecs_t> mSfEarlyGpuDuration;
+    const std::optional<nsecs_t> mAppEarlyGpuDuration;
 
     const nsecs_t mHwcMinWorkDuration;
+    const bool mUsePropertyOverrides;
 };
 
 } // namespace impl
