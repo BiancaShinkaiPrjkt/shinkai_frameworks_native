@@ -16,8 +16,6 @@
 
 #define ATRACE_TAG ATRACE_TAG_GRAPHICS
 
-#include <algorithm>
-
 #include "FpsReporter.h"
 #include "Layer.h"
 #include "SurfaceFlinger.h"
@@ -35,22 +33,21 @@ void FpsReporter::dispatchLayerFps(const frontend::LayerHierarchy& layerHierarch
         return;
     }
 
-    std::vector<TrackedListener> localListeners;
+    struct Task {
+        std::vector<sp<gui::IFpsListener>> listeners;
+        const frontend::LayerHierarchy* hierarchy = nullptr;
+    };
+    std::unordered_map<int32_t, Task> tasks;
     {
         std::scoped_lock lock(mMutex);
         if (mListeners.empty()) {
             return;
         }
 
-        std::transform(mListeners.begin(), mListeners.end(), std::back_inserter(localListeners),
-                       [](const std::pair<wp<IBinder>, TrackedListener>& entry) {
-                           return entry.second;
-                       });
+        for (const auto& [_, listener] : mListeners) {
+            tasks[listener.taskId].listeners.push_back(listener.listener);
+        }
     }
-
-    std::unordered_set<int32_t> seenTasks;
-    std::vector<std::pair<TrackedListener, const frontend::LayerHierarchy*>>
-            listenersAndLayersToReport;
 
     layerHierarchy.traverse([&](const frontend::LayerHierarchy& hierarchy,
                                 const frontend::LayerHierarchy::TraversalPath& traversalPath) {
@@ -59,25 +56,21 @@ void FpsReporter::dispatchLayerFps(const frontend::LayerHierarchy& layerHierarch
         }
         const auto& metadata = hierarchy.getLayer()->metadata;
         if (metadata.has(gui::METADATA_TASK_ID)) {
-            int32_t taskId = metadata.getInt32(gui::METADATA_TASK_ID, 0);
-            if (seenTasks.count(taskId) == 0) {
-                // localListeners is expected to be tiny
-                for (TrackedListener& listener : localListeners) {
-                    if (listener.taskId == taskId) {
-                        seenTasks.insert(taskId);
-                        listenersAndLayersToReport.push_back({listener, &hierarchy});
-                        break;
-                    }
-                }
+            const auto task = tasks.find(metadata.getInt32(gui::METADATA_TASK_ID, 0));
+            if (task != tasks.end() && task->second.hierarchy == nullptr) {
+                task->second.hierarchy = &hierarchy;
             }
         }
         return true;
     });
 
-    for (const auto& [listener, hierarchy] : listenersAndLayersToReport) {
+    for (const auto& [_, task] : tasks) {
+        if (task.hierarchy == nullptr) {
+            continue;
+        }
         std::unordered_set<int32_t> layerIds;
 
-        hierarchy->traverse([&](const frontend::LayerHierarchy& hierarchy,
+        task.hierarchy->traverse([&](const frontend::LayerHierarchy& hierarchy,
                                 const frontend::LayerHierarchy::TraversalPath& traversalPath) {
             if (traversalPath.variant == frontend::LayerHierarchy::Variant::Detached) {
                 return false;
@@ -86,7 +79,10 @@ void FpsReporter::dispatchLayerFps(const frontend::LayerHierarchy& layerHierarch
             return true;
         });
 
-        listener.listener->onFpsReported(mFrameTimeline.computeFps(layerIds));
+        const float fps = mFrameTimeline.computeFps(layerIds);
+        for (const auto& listener : task.listeners) {
+            listener->onFpsReported(fps);
+        }
     }
 
     mLastDispatch = now;

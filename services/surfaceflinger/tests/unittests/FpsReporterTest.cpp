@@ -165,11 +165,15 @@ TEST_F(FpsReporterTest, callsListeners) {
     EXPECT_CALL(mFrameTimeline, computeFps(UnorderedElementsAre(1, 11, 111)))
             .WillOnce(Return(expectedFps));
 
+    auto secondListener = sp<TestableFpsListener>::make();
     mFpsReporter->addListener(mFpsListener, kTaskId);
+    mFpsReporter->addListener(secondListener, kTaskId);
     mClock->advanceTime(600ms);
     mFpsReporter->dispatchLayerFps(hierarchyBuilder.getHierarchy());
     EXPECT_EQ(expectedFps, mFpsListener->lastReportedFps);
+    EXPECT_EQ(expectedFps, secondListener->lastReportedFps);
     mFpsReporter->removeListener(mFpsListener);
+    mFpsReporter->removeListener(secondListener);
     Mock::VerifyAndClearExpectations(&mFrameTimeline);
 
     EXPECT_CALL(mFrameTimeline, computeFps(_)).Times(0);
