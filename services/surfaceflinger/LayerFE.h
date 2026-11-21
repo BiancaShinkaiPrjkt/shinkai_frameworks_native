@@ -48,6 +48,7 @@ public:
     const compositionengine::LayerFECompositionState* getCompositionState() const override;
     bool onPreComposition(bool updatingOutputGeometryThisFrame) override;
     const char* getDebugName() const override;
+    bool isUdfpsTouchedLayer() const override { return mIsUdfpsTouchedLayer; }
     int32_t getSequence() const override;
     bool hasRoundedCorners() const override;
     void setWasClientComposed(const sp<Fence>&) override;
@@ -101,6 +102,7 @@ private:
 
     CompositionResult mCompositionResult;
     std::string mName;
+    const bool mIsUdfpsTouchedLayer;
     std::promise<FenceResult> mReleaseFence;
     ReleaseFencePromiseStatus mReleaseFencePromiseStatus = ReleaseFencePromiseStatus::UNINITIALIZED;
     HwcLayerDebugState mLastHwcState;

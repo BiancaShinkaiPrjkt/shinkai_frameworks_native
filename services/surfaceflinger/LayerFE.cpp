@@ -19,6 +19,7 @@
 #define ATRACE_TAG ATRACE_TAG_GRAPHICS
 
 #include <common/trace.h>
+#include <compositionengine/UdfpsExtension.h>
 #include <gui/GLConsumer.h>
 #include <math/vec3.h>
 #include <system/window.h>
@@ -75,7 +76,8 @@ void getDrawingTransformMatrix(const std::shared_ptr<renderengine::ExternalTextu
 
 } // namespace
 
-LayerFE::LayerFE(const std::string& name) : mName(name) {}
+LayerFE::LayerFE(const std::string& name)
+      : mName(name), mIsUdfpsTouchedLayer(name.find(UDFPS_TOUCHED_LAYER_NAME) != std::string::npos) {}
 
 LayerFE::~LayerFE() {
     // Ensures that no promise is left unfulfilled before the LayerFE is destroyed.

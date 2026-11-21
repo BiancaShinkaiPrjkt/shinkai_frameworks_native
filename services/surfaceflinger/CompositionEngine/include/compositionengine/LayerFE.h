@@ -182,6 +182,7 @@ public:
 
     // Gets some kind of identifier for the layer for debug purposes.
     virtual const char* getDebugName() const = 0;
+    virtual bool isUdfpsTouchedLayer() const { return false; }
 
     // Gets the sequence number: a serial number that uniquely identifies a Layer
     virtual int32_t getSequence() const = 0;

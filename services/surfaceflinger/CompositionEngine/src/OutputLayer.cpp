@@ -767,7 +767,7 @@ void OutputLayer::writeOutputDependentGeometryStateToHWC(HWC2::Layer* hwcLayer,
     } else if (strncmp(getLayerFE().getDebugName(), UDFPS_DIM_LAYER_NAME,
                        strlen(UDFPS_DIM_LAYER_NAME)) == 0) {
         z_udfps = getUdfpsDimZOrder(z);
-    } else if (strstr(getLayerFE().getDebugName(), UDFPS_TOUCHED_LAYER_NAME) != nullptr) {
+    } else if (getLayerFE().isUdfpsTouchedLayer()) {
         z_udfps = getUdfpsZOrder(z, true);
     }
 
