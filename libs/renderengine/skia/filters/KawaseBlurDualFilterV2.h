@@ -83,14 +83,15 @@ private:
     mutable sk_sp<SkSurface> mCachedSurfaces[kMaxSurfaces];
     mutable sk_sp<SkSurface> mCachedProtectedSurfaces[kMaxSurfaces];
 
-    void blurInto(const sk_sp<SkSurface>& drawSurface, const int destWidth,
+    void blurInto(const sk_sp<SkSurface>& drawSurface, const SkIRect& destRect, const int destWidth,
                   const sk_sp<SkImage>& readImage, const SkIRect& srcRect,
                   const bool inputEdgesNeedClamp, const float radius, const float alpha,
                   const sk_sp<SkRuntimeEffect>&) const;
 
-    void blurInto(const sk_sp<SkSurface>& drawSurface, const sk_sp<SkShader> input,
-                  const SkIRect& srcRect, const SkMatrix& srcRectToInputMatrix,
-                  const bool inputEdgesNeedClamp, const float radius, const float alpha,
+    void blurInto(const sk_sp<SkSurface>& drawSurface, const SkIRect& destRect,
+                  const sk_sp<SkShader> input, const SkIRect& srcRect,
+                  const SkMatrix& srcRectToInputMatrix, const bool inputEdgesNeedClamp,
+                  const float radius, const float alpha,
                   const sk_sp<SkRuntimeEffect>&) const;
 };
 
