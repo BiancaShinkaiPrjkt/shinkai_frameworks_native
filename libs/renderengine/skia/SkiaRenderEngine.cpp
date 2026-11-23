@@ -1009,12 +1009,17 @@ void SkiaRenderEngine::drawLayersInternal(
                             dstSurface->recordingContext()) {
                     mCompositionLayerSurface = dstSurface->makeSurface(dstSurface->imageInfo());
                 }
-                // Switching away from this layer below does not restore its canvas, so drop
-                // what the previous frame left on it.
-                mCompositionLayerSurface->getCanvas()->restoreToCount(1);
-                activeSurface = mCompositionLayerSurface;
-                canvas = mCapture->tryOffscreenCapture(activeSurface.get(), &offscreenCaptureState);
-                blurCompositionLayer = &layer;
+                if (mCompositionLayerSurface) {
+                    // Switching away from this layer below does not restore its canvas, so drop
+                    // what the previous frame left on it.
+                    mCompositionLayerSurface->getCanvas()->restoreToCount(1);
+                    activeSurface = mCompositionLayerSurface;
+                    canvas = mCapture->tryOffscreenCapture(activeSurface.get(),
+                                                           &offscreenCaptureState);
+                    blurCompositionLayer = &layer;
+                } else {
+                    ALOGW("Failed to allocate composition layer surface for blur");
+                }
                 break;
             }
         }
