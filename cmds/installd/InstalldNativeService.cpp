@@ -437,8 +437,8 @@ static void tarPutOctal(char* field, size_t len, uint64_t value) {
              static_cast<unsigned long long>(value));
 }
 
-static bool tarWriteHeader(int fd, const std::string& path, uint64_t size, char type,
-                           time_t mtime) {
+static int tarWriteHeader(int fd, const std::string& path, uint64_t size, char type,
+                          time_t mtime) {
     std::string name = path;
     std::string prefix;
 
@@ -450,14 +450,14 @@ static bool tarWriteHeader(int fd, const std::string& path, uint64_t size, char 
         if (splitAt == std::string::npos) {
             LOG(WARNING) << "tarAppData: path too long for ustar, skipping (" << name.size()
                          << " bytes): " << name;
-            return false;
+            return 1;
         }
         prefix = name.substr(0, splitAt);
         name   = name.substr(splitAt + 1);
         if (name.size() > 99 || prefix.size() > 154) {
             LOG(WARNING) << "tarAppData: path split failed (name=" << name.size()
                          << " prefix=" << prefix.size() << "), skipping: " << path;
-            return false;
+            return 1;
         }
     }
 
@@ -486,7 +486,10 @@ static bool tarWriteHeader(int fd, const std::string& path, uint64_t size, char 
     for (size_t i = 0; i < kTarBlock; i++) sum += static_cast<unsigned char>(hdr[i]);
     tarPutOctal(hdr + 148, 8, sum);
 
-    return android::base::WriteFully(fd, hdr, kTarBlock);
+    if (!android::base::WriteFully(fd, hdr, kTarBlock)) {
+        return -1;
+    }
+    return 0;
 }
 
 static constexpr uint64_t kTarMaxFileSize  = (uint64_t)4  * 1024 * 1024 * 1024;
@@ -528,10 +531,9 @@ static int tarTree(int fd, const std::string& path, const std::string& rel,
         if (S_ISLNK(sb.st_mode)) {
             continue;
         } else if (S_ISDIR(sb.st_mode)) {
-            if (!tarWriteHeader(fd, childRel + "/", 0, '5', sb.st_mtime)) {
-                LOG(WARNING) << "tarAppData: failed to write dir header for " << childRel;
-                continue;
-            }
+            const int hdrRc = tarWriteHeader(fd, childRel + "/", 0, '5', sb.st_mtime);
+            if (hdrRc < 0) return -EIO;
+            if (hdrRc > 0) continue;
             const int rc = tarTree(fd, childPath, childRel, excludeCache, false, ioBuf);
             if (rc != 0) return rc;
         } else if (S_ISREG(sb.st_mode)) {
@@ -548,10 +550,9 @@ static int tarTree(int fd, const std::string& path, const std::string& rel,
                 return -err;
             }
             const uint64_t size = static_cast<uint64_t>(sb.st_size);
-            if (!tarWriteHeader(fd, childRel, size, '0', sb.st_mtime)) {
-                LOG(WARNING) << "tarAppData: failed to write file header for " << childRel;
-                continue;
-            }
+            const int hdrRc = tarWriteHeader(fd, childRel, size, '0', sb.st_mtime);
+            if (hdrRc < 0) return -EIO;
+            if (hdrRc > 0) continue;
 
             uint64_t remaining = size;
             while (remaining > 0) {
@@ -2136,7 +2137,7 @@ binder::Status InstalldNativeService::tarAppData(const std::optional<std::string
         for (size_t i = 0; i < extDirs.size(); i++) {
             struct stat esb;
             if (lstat(extDirs[i].c_str(), &esb) != 0 || !S_ISDIR(esb.st_mode)) continue;
-            if (!tarWriteHeader(fd, std::string(kExtLabels[i]) + "/", 0, '5', esb.st_mtime)) {
+            if (tarWriteHeader(fd, std::string(kExtLabels[i]) + "/", 0, '5', esb.st_mtime) != 0) {
                 return error(StringPrintf("Failed to archive %s", extDirs[i].c_str()));
             }
             const int rc = tarTree(fd, extDirs[i], kExtLabels[i], excludeCache, true, ioBuf);
@@ -2459,24 +2460,35 @@ binder::Status InstalldNativeService::untarAppData(
         return error("untarAppData received an invalid input fd");
     }
 
-    std::string base;
-    {
-        LOCK_PACKAGE_USER();
-        const char* uuid_ = uuid ? uuid->c_str() : nullptr;
-        const char* pkg = packageName.c_str();
-        base = ce ? create_data_user_ce_package_path(uuid_, userId, pkg)
-                  : create_data_user_de_package_path(uuid_, userId, pkg);
+    const char* uuid_ = uuid ? uuid->c_str() : nullptr;
+    const char* pkg = packageName.c_str();
+    const std::string base = ce ? create_data_user_ce_package_path(uuid_, userId, pkg)
+                              : create_data_user_de_package_path(uuid_, userId, pkg);
+    const std::string staging = base + ".shinkai_restore_tmp";
+    const std::string backup = base + ".shinkai_restore_old";
 
-        if (delete_dir_contents(base, false) != 0) {
-            return error("untarAppData: failed to clear " + base);
-        }
-        if (ce) {
-            remove_path_xattr(base, kXattrInodeCache);
-            remove_path_xattr(base, kXattrInodeCodeCache);
-        }
+    if (delete_dir_contents_and_dir(staging, true /* ignore_if_missing */) != 0) {
+        return error("untarAppData: failed to clear staging " + staging);
     }
 
     const uid_t uid = multiuser_get_uid(userId, appId);
+    if (mkdir(staging.c_str(), 0700) != 0) {
+        return error(StringPrintf("untarAppData: mkdir failed for %s: %s",
+                staging.c_str(), strerror(errno)));
+    }
+    struct StagingGuard {
+        std::string path;
+        bool active = true;
+        ~StagingGuard() {
+            if (active) {
+                delete_dir_contents_and_dir(path, true /* ignore_if_missing */);
+            }
+        }
+    } stagingGuard{staging, true};
+    if (chown(staging.c_str(), uid, uid) != 0) {
+        PLOG(WARNING) << "untarAppData: chown failed for " << staging;
+    }
+
     std::vector<char> ioBuf(65536);
     char hdr[kTarBlock];
     uint32_t entryCount = 0;
@@ -2525,17 +2537,18 @@ binder::Status InstalldNativeService::untarAppData(
         while (!clean.empty() && clean.back() == '/') clean.pop_back();
         if (clean.empty()) { DRAIN_OR_FAIL("untarAppData"); continue; }
 
-        const std::string dest = base + "/" + clean;
+        const std::string dest = staging + "/" + clean;
 
         if (type == '5') {
-            if (!tarMkdirsInternal(base, clean, uid)) {
-                return error(StringPrintf("untarAppData: mkdir failed under %s", base.c_str()));
+            if (!tarMkdirsInternal(staging, clean, uid)) {
+                return error(StringPrintf("untarAppData: mkdir failed under %s", staging.c_str()));
             }
         } else if (type == '0' || type == '\0') {
             const size_t slash = clean.find_last_of('/');
             if (slash != std::string::npos) {
-                if (!tarMkdirsInternal(base, clean.substr(0, slash), uid)) {
-                    return error(StringPrintf("untarAppData: mkdir failed under %s", base.c_str()));
+                if (!tarMkdirsInternal(staging, clean.substr(0, slash), uid)) {
+                    return error(StringPrintf("untarAppData: mkdir failed under %s",
+                            staging.c_str()));
                 }
             }
             unique_fd out(open(dest.c_str(),
@@ -2576,6 +2589,46 @@ binder::Status InstalldNativeService::untarAppData(
 #undef DRAIN_OR_FAIL
 
     LOCK_PACKAGE_USER();
+    struct stat origSb;
+    const bool hasOrigStat = (lstat(base.c_str(), &origSb) == 0);
+
+    if (delete_dir_contents_and_dir(backup, true /* ignore_if_missing */) != 0) {
+        return error("untarAppData: failed to clear backup " + backup);
+    }
+
+    if (hasOrigStat && rename(base.c_str(), backup.c_str()) != 0) {
+        return error(StringPrintf("untarAppData: failed to move %s to backup: %s",
+                base.c_str(), strerror(errno)));
+    }
+
+    if (rename(staging.c_str(), base.c_str()) != 0) {
+        const int renameErr = errno;
+        if (hasOrigStat && rename(backup.c_str(), base.c_str()) != 0) {
+            PLOG(ERROR) << "untarAppData: rollback rename failed from " << backup << " to "
+                        << base;
+        }
+        return error(StringPrintf("untarAppData: failed to move staging %s to %s: %s",
+                staging.c_str(), base.c_str(), strerror(renameErr)));
+    }
+    stagingGuard.active = false;
+
+    if (hasOrigStat) {
+        if (chmod(base.c_str(), origSb.st_mode & 07777) != 0) {
+            PLOG(WARNING) << "untarAppData: chmod failed for " << base;
+        }
+        if (chown(base.c_str(), origSb.st_uid, origSb.st_gid) != 0) {
+            PLOG(WARNING) << "untarAppData: chown failed for " << base;
+        }
+        if (delete_dir_contents_and_dir(backup, true /* ignore_if_missing */) != 0) {
+            PLOG(WARNING) << "untarAppData: failed to remove backup " << backup;
+        }
+    }
+
+    if (ce) {
+        remove_path_xattr(base, kXattrInodeCache);
+        remove_path_xattr(base, kXattrInodeCodeCache);
+    }
+
     return restoreconAppDataLocked(uuid, packageName, userId, storageFlags, appId, seInfo);
 }
 
