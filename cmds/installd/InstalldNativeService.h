@@ -114,6 +114,8 @@ public:
             const ::android::os::ParcelFileDescriptor& inFd);
     binder::Status publishBackupArchive(int32_t userId, const std::string& archiveId,
             const ::android::os::ParcelFileDescriptor& inFd);
+    binder::Status exportBackupArchive(int32_t userId, const std::string& archiveId,
+            const ::android::os::ParcelFileDescriptor& inFd) override;
     binder::Status openBackupArchive(int32_t userId, const std::string& archiveId,
             ::android::os::ParcelFileDescriptor* _aidl_return);
     binder::Status deleteBackupArchive(int32_t userId, const std::string& archiveId);

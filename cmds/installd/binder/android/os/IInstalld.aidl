@@ -127,6 +127,8 @@ interface IInstalld {
             in ParcelFileDescriptor inFd);
     void publishBackupArchive(int userId, @utf8InCpp String archiveId,
             in ParcelFileDescriptor inFd);
+    void exportBackupArchive(int userId, @utf8InCpp String archiveId,
+            in ParcelFileDescriptor inFd);
     ParcelFileDescriptor openBackupArchive(int userId, @utf8InCpp String archiveId);
     void deleteBackupArchive(int userId, @utf8InCpp String archiveId);
     @utf8InCpp String[] listBackupArchives(int userId);

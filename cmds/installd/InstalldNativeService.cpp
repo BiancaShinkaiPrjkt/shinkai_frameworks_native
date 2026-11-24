@@ -438,7 +438,7 @@ static void tarPutOctal(char* field, size_t len, uint64_t value) {
 }
 
 static int tarWriteHeader(int fd, const std::string& path, uint64_t size, char type,
-                          time_t mtime) {
+                          time_t mtime, mode_t mode = 0) {
     std::string name = path;
     std::string prefix;
 
@@ -472,7 +472,8 @@ static int tarWriteHeader(int fd, const std::string& path, uint64_t size, char t
     }
     if (!prefix.empty()) memcpy(hdr + 345, prefix.c_str(), prefix.size());
 
-    tarPutOctal(hdr + 100, 8, type == '5' ? 0755 : 0644);
+    const mode_t outMode = (mode & 0777) ? (mode & 0777) : (type == '5' ? 0755 : 0644);
+    tarPutOctal(hdr + 100, 8, outMode);
     tarPutOctal(hdr + 108, 8, 0);
     tarPutOctal(hdr + 116, 8, 0);
     tarPutOctal(hdr + 124, 12, size);
@@ -531,7 +532,8 @@ static int tarTree(int fd, const std::string& path, const std::string& rel,
         if (S_ISLNK(sb.st_mode)) {
             continue;
         } else if (S_ISDIR(sb.st_mode)) {
-            const int hdrRc = tarWriteHeader(fd, childRel + "/", 0, '5', sb.st_mtime);
+            const int hdrRc = tarWriteHeader(fd, childRel + "/", 0, '5', sb.st_mtime,
+                                             sb.st_mode & 0777);
             if (hdrRc < 0) return -EIO;
             if (hdrRc > 0) continue;
             const int rc = tarTree(fd, childPath, childRel, excludeCache, false, ioBuf);
@@ -550,7 +552,8 @@ static int tarTree(int fd, const std::string& path, const std::string& rel,
                 return -err;
             }
             const uint64_t size = static_cast<uint64_t>(sb.st_size);
-            const int hdrRc = tarWriteHeader(fd, childRel, size, '0', sb.st_mtime);
+            const int hdrRc = tarWriteHeader(fd, childRel, size, '0', sb.st_mtime,
+                                             sb.st_mode & 0777);
             if (hdrRc < 0) return -EIO;
             if (hdrRc > 0) continue;
 
@@ -2137,7 +2140,7 @@ binder::Status InstalldNativeService::tarAppData(const std::optional<std::string
         for (size_t i = 0; i < extDirs.size(); i++) {
             struct stat esb;
             if (lstat(extDirs[i].c_str(), &esb) != 0 || !S_ISDIR(esb.st_mode)) continue;
-            if (tarWriteHeader(fd, std::string(kExtLabels[i]) + "/", 0, '5', esb.st_mtime) != 0) {
+            if (tarWriteHeader(fd, std::string(kExtLabels[i]) + "/", 0, '5', esb.st_mtime, 0755) != 0) {
                 return error(StringPrintf("Failed to archive %s", extDirs[i].c_str()));
             }
             const int rc = tarTree(fd, extDirs[i], kExtLabels[i], excludeCache, true, ioBuf);
@@ -2362,7 +2365,9 @@ binder::Status InstalldNativeService::untarAppDataExternal(
                         continue;
                     }
                 } else {
-                    if (mkdir(root.c_str(), 0771) != 0 && errno != EEXIST) {
+                    if (mkdir(root.c_str(), 0771) == 0) {
+                        lchown(root.c_str(), mediaUid, mediaUid);
+                    } else if (errno != EEXIST) {
                         DRAIN_OR_FAIL("untarAppDataExternal");
                         continue;
                     }
@@ -2508,6 +2513,7 @@ binder::Status InstalldNativeService::untarAppData(
                     kTarMaxEntries));
         }
 
+        const uint64_t rawMode = tarReadOctal(hdr + 100, 8);
         const uint64_t size = tarReadOctal(hdr + 124, 12);
         if (size == UINT64_MAX) {
             return error("untarAppData: octal overflow in size field");
@@ -2542,6 +2548,11 @@ binder::Status InstalldNativeService::untarAppData(
         if (type == '5') {
             if (!tarMkdirsInternal(staging, clean, uid)) {
                 return error(StringPrintf("untarAppData: mkdir failed under %s", staging.c_str()));
+            }
+            const mode_t dirMode = (rawMode != UINT64_MAX && rawMode != 0)
+                    ? ((static_cast<mode_t>(rawMode) & 0777) | 0700) : 0700;
+            if (chmod(dest.c_str(), dirMode) != 0) {
+                PLOG(WARNING) << "untarAppData: chmod failed for " << dest;
             }
         } else if (type == '0' || type == '\0') {
             const size_t slash = clean.find_last_of('/');
@@ -2581,6 +2592,11 @@ binder::Status InstalldNativeService::untarAppData(
                 return error("untarAppData: truncated archive after file body");
             }
             fchown(out.get(), uid, uid);
+            const mode_t fileMode = (rawMode != UINT64_MAX && rawMode != 0)
+                    ? ((static_cast<mode_t>(rawMode) & 0777) | 0600) : 0600;
+            if (fchmod(out.get(), fileMode) != 0) {
+                PLOG(WARNING) << "untarAppData: fchmod failed for " << dest;
+            }
             totalExtracted += size;
         } else {
             DRAIN_OR_FAIL("untarAppData");
@@ -2644,35 +2660,37 @@ static bool isValidArchiveId(const std::string& archiveId) {
     return true;
 }
 
-binder::Status InstalldNativeService::publishBackupArchive(
+static binder::Status publishArchiveToMediaDir(
         int32_t userId, const std::string& archiveId,
-        const ::android::os::ParcelFileDescriptor& inFd) {
+        const ::android::os::ParcelFileDescriptor& inFd,
+        const char* subdir, mode_t fileMode, const char* opName) {
     ENFORCE_UID(AID_SYSTEM);
     ENFORCE_VALID_USER(userId);
     if (!isValidArchiveId(archiveId)) {
-        return error("publishBackupArchive: invalid archiveId");
+        return error(StringPrintf("%s: invalid archiveId", opName));
     }
     const int srcFd = inFd.get();
     if (srcFd < 0) {
-        return error("publishBackupArchive received an invalid input fd");
+        return error(StringPrintf("%s received an invalid input fd", opName));
     }
 
     const uid_t mediaUid = multiuser_get_uid(userId, AID_MEDIA_RW);
-    const std::string backupDir =
-            StringPrintf("/data/media/%d/AppDataBackup", userId);
-    const std::string destPath = backupDir + "/" + archiveId + ".vbak";
+    const std::string destDir = StringPrintf("/data/media/%d/%s", userId, subdir);
+    const std::string destPath = destDir + "/" + archiveId + ".vbak";
     const std::string tmpPath  = destPath + ".tmp";
 
-    if (mkdir(backupDir.c_str(), 0771) != 0 && errno != EEXIST) {
-        return error(StringPrintf("publishBackupArchive: mkdir %s failed: %s",
-                backupDir.c_str(), strerror(errno)));
+    if (mkdir(destDir.c_str(), 0771) == 0) {
+        lchown(destDir.c_str(), mediaUid, mediaUid);
+    } else if (errno != EEXIST) {
+        return error(StringPrintf("%s: mkdir %s failed: %s",
+                opName, destDir.c_str(), strerror(errno)));
     }
 
     unique_fd destFd(open(tmpPath.c_str(),
-            O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0660));
+            O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, fileMode));
     if (destFd.get() < 0) {
-        return error(StringPrintf("publishBackupArchive: cannot create %s: %s",
-                tmpPath.c_str(), strerror(errno)));
+        return error(StringPrintf("%s: cannot create %s: %s",
+                opName, tmpPath.c_str(), strerror(errno)));
     }
 
     char buf[65536];
@@ -2683,37 +2701,51 @@ binder::Status InstalldNativeService::publishBackupArchive(
         if (n < 0) {
             if (errno == EINTR) continue;
             unlink(tmpPath.c_str());
-            return error(StringPrintf("publishBackupArchive: read error: %s",
-                    strerror(errno)));
+            return error(StringPrintf("%s: read error: %s",
+                    opName, strerror(errno)));
         }
         totalWritten += (uint64_t)n;
         if (totalWritten > kTarMaxTotalSize) {
             unlink(tmpPath.c_str());
-            return error(StringPrintf("publishBackupArchive: input exceeds size "
-                    "limit (%" PRIu64 " bytes)", kTarMaxTotalSize));
+            return error(StringPrintf("%s: input exceeds size "
+                    "limit (%" PRIu64 " bytes)", opName, kTarMaxTotalSize));
         }
         if (!android::base::WriteFully(destFd.get(), buf, (size_t)n)) {
             unlink(tmpPath.c_str());
-            return error(StringPrintf("publishBackupArchive: write error: %s",
-                    strerror(errno)));
+            return error(StringPrintf("%s: write error: %s",
+                    opName, strerror(errno)));
         }
     }
 
     if (fsync(destFd.get()) != 0) {
         unlink(tmpPath.c_str());
-        return error(StringPrintf("publishBackupArchive: fsync failed: %s",
-                strerror(errno)));
+        return error(StringPrintf("%s: fsync failed: %s",
+                opName, strerror(errno)));
     }
     fchown(destFd.get(), mediaUid, mediaUid);
-    fchmod(destFd.get(), 0660);
+    fchmod(destFd.get(), fileMode);
     destFd.reset();
 
     if (rename(tmpPath.c_str(), destPath.c_str()) != 0) {
         unlink(tmpPath.c_str());
-        return error(StringPrintf("publishBackupArchive: rename failed: %s",
-                strerror(errno)));
+        return error(StringPrintf("%s: rename failed: %s",
+                opName, strerror(errno)));
     }
     return ok();
+}
+
+binder::Status InstalldNativeService::publishBackupArchive(
+        int32_t userId, const std::string& archiveId,
+        const ::android::os::ParcelFileDescriptor& inFd) {
+    return publishArchiveToMediaDir(
+            userId, archiveId, inFd, "AppDataBackup", 0660, "publishBackupArchive");
+}
+
+binder::Status InstalldNativeService::exportBackupArchive(
+        int32_t userId, const std::string& archiveId,
+        const ::android::os::ParcelFileDescriptor& inFd) {
+    return publishArchiveToMediaDir(
+            userId, archiveId, inFd, "Download", 0664, "exportBackupArchive");
 }
 
 binder::Status InstalldNativeService::openBackupArchive(
