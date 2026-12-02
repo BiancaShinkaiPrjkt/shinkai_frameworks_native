@@ -60,7 +60,10 @@ public:
     virtual bool needsReleaseNotify() override { return true; }
     virtual void onBufferReleased() override { mListener->onBufferReleased(); }
 
-    virtual void onBuffersDiscarded(const std::vector<sp<GraphicBuffer>>& buffers) override {
+    virtual void onBufferDetached(uint64_t /*bufferId*/) override {}
+
+    virtual void onBuffersDiscarded(const std::vector<sp<GraphicBuffer>>& buffers,
+                                    const std::vector<uint64_t>& /*bufferIds*/) override {
         if (auto producer = mProducer.promote()) {
             producer->onBuffersDiscarded(buffers);
         }

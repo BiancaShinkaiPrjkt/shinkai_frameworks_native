@@ -272,6 +272,7 @@ private:
     bool mForceHwcCopy;
     bool mSecure;
     int mSinkUsage;
+    sp<Fence> mGpuClientTargetAcquireFence = Fence::NO_FENCE;
 };
 
 } // namespace android

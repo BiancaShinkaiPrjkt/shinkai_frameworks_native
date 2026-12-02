@@ -56,7 +56,11 @@ class BufferItemConsumerTest : public ::testing::Test {
 
         virtual void onBufferReleased() override {}
         virtual bool needsReleaseNotify() override { return true; }
-        virtual void onBuffersDiscarded(const std::vector<int32_t>&) override {}
+        virtual void onBuffersDiscarded(const std::vector<int32_t>&,
+                                        const std::vector<uint64_t>&) override {}
+        virtual void onBufferDetached(int slot, uint64_t bufferId) override {
+            mTest->HandleBufferDetached(slot, bufferId);
+        }
 
         BufferItemConsumerTest* mTest;
     };
@@ -90,6 +94,14 @@ class BufferItemConsumerTest : public ::testing::Test {
         std::lock_guard<std::mutex> lock(mMutex);
         mFreedBufferCount++;
         ALOGD("HandleBufferFreed, mFreedBufferCount=%d", mFreedBufferCount);
+    }
+
+    void HandleBufferDetached(int slot, uint64_t bufferId) {
+        std::lock_guard<std::mutex> lock(mMutex);
+        mDetachedBufferSlots.push_back(slot);
+        mDetachedBufferIds.push_back(bufferId);
+        ALOGD("HandleBufferDetached, slot=%d bufferId=%" PRIu64 " mDetachedBufferSlots-count=%zu",
+              slot, bufferId, mDetachedBufferSlots.size());
     }
 
     void DequeueBuffer(int* outSlot) {
@@ -146,6 +158,8 @@ class BufferItemConsumerTest : public ::testing::Test {
 
     std::mutex mMutex;
     int mFreedBufferCount{0};
+    std::vector<int> mDetachedBufferSlots = {};
+    std::vector<uint64_t> mDetachedBufferIds = {};
 
     sp<BufferItemConsumer> mBIC;
     sp<BufferFreedListener> mBFL;
@@ -271,11 +285,17 @@ TEST_F(BufferItemConsumerTest, DetachBufferWithBuffer) {
 
     sp<GraphicBuffer> buffer = mBuffers[slot];
     EXPECT_EQ(OK, mBIC->detachBuffer(buffer));
+    EXPECT_THAT(mDetachedBufferSlots, testing::ElementsAre(slot));
+    EXPECT_THAT(mDetachedBufferIds, testing::ElementsAre(buffer->getId()));
 }
 
 TEST_F(BufferItemConsumerTest, UnlimitedSlots_AcquireReleaseAll) {
-    ASSERT_EQ(OK, mProducer->extendSlotCount(256));
-    mBuffers.resize(256);
+    // When bigger_imagereader is enabled, BufferItemConsumer is already initialized
+    // with MAX_EXTENDED_BUFFER_SLOTS (1024 > 256), so calling extendSlotCount(256) will fail.
+    if (!com::android::graphics::libgui::flags::bigger_imagereader()) {
+        ASSERT_EQ(OK, mProducer->extendSlotCount(256));
+    }
+    mBuffers.resize(BufferQueueDefs::MAX_EXTENDED_BUFFER_SLOTS);
 
     ASSERT_EQ(OK, mProducer->setMaxDequeuedBufferCount(100));
 
@@ -297,8 +317,12 @@ TEST_F(BufferItemConsumerTest, UnlimitedSlots_AcquireReleaseAll) {
 }
 
 TEST_F(BufferItemConsumerTest, UnlimitedSlots_AcquireDetachAll) {
-    ASSERT_EQ(OK, mProducer->extendSlotCount(256));
-    mBuffers.resize(256);
+    // When bigger_imagereader is enabled, BufferItemConsumer is already initialized
+    // with MAX_EXTENDED_BUFFER_SLOTS (1024 > 256), so calling extendSlotCount(256) will fail.
+    if (!com::android::graphics::libgui::flags::bigger_imagereader()) {
+        ASSERT_EQ(OK, mProducer->extendSlotCount(256));
+    }
+    mBuffers.resize(BufferQueueDefs::MAX_EXTENDED_BUFFER_SLOTS);
 
     ASSERT_EQ(OK, mProducer->setMaxDequeuedBufferCount(100));
 
@@ -316,6 +340,81 @@ TEST_F(BufferItemConsumerTest, UnlimitedSlots_AcquireDetachAll) {
         int slot;
         AcquireBuffer(&slot);
         DetachBuffer(slot);
+    }
+}
+
+TEST_F(BufferItemConsumerTest, UnlimitedSlots_HugeConsumer) {
+    if (!com::android::graphics::libgui::flags::bigger_imagereader()) {
+        GTEST_SKIP() << "Test requires bigger_imagereader flag to be enabled";
+    }
+
+    constexpr int kHugeConsumerSize = 512;
+    auto [consumer, surface] = BufferItemConsumer::create(kUsage, kHugeConsumerSize);
+
+    consumer->setName(String8("HugeConsumerTestBQ"));
+
+    int bufferCount;
+    ASSERT_EQ(OK, surface->query(NATIVE_WINDOW_MAX_BUFFER_COUNT, &bufferCount));
+    ASSERT_EQ(bufferCount, BufferQueueDefs::NUM_BUFFER_SLOTS)
+            << "Before connecting, the number of buffer slots is the default.";
+
+    sp<SurfaceListener> listener = sp<StubSurfaceListener>::make();
+    ASSERT_EQ(OK, surface->connect(NATIVE_WINDOW_API_CPU, listener));
+
+    ASSERT_EQ(OK, surface->query(NATIVE_WINDOW_MAX_BUFFER_COUNT, &bufferCount));
+    ASSERT_GT(bufferCount, kHugeConsumerSize)
+            << "After connecting, the number of buffer slots is increased.";
+
+    std::vector<std::tuple<sp<GraphicBuffer>, sp<Fence>>> buffersAndFences;
+    buffersAndFences.reserve(kHugeConsumerSize);
+    for (int i = 0; i < kHugeConsumerSize; i++) {
+        sp<GraphicBuffer> buffer;
+        sp<Fence> fence;
+        ASSERT_EQ(OK, surface->dequeueBuffer(&buffer, &fence));
+        ASSERT_EQ(OK, surface->queueBuffer(buffer, fence));
+
+        BufferItem item;
+        ASSERT_EQ(OK, consumer->acquireBuffer(&item, /*presentWhen*/ 0));
+        ASSERT_NE(item.mGraphicBuffer, nullptr);
+        buffersAndFences.push_back({item.mGraphicBuffer, item.mFence});
+    }
+
+    for (auto& [buffer, fence] : buffersAndFences) {
+        ASSERT_EQ(OK, consumer->releaseBuffer(buffer, fence));
+    }
+}
+
+TEST_F(BufferItemConsumerTest, SetMaxAcquiredBufferCount_WithExpandedSlots) {
+    if (!com::android::graphics::libgui::flags::bigger_imagereader()) {
+        GTEST_SKIP() << "Test requires bigger_imagereader flag to be enabled";
+    }
+
+    constexpr int kInitialSize = 128;
+    constexpr int kUpdatedSize = 70;
+    auto [consumer, surface] = BufferItemConsumer::create(kUsage, kInitialSize);
+
+    consumer->setName(String8("SetMaxAcquiredTestBQ"));
+    sp<SurfaceListener> listener = sp<StubSurfaceListener>::make();
+    ASSERT_EQ(OK, surface->connect(NATIVE_WINDOW_API_CPU, listener));
+
+    ASSERT_EQ(OK, consumer->setMaxAcquiredBufferCount(kUpdatedSize));
+
+    std::vector<std::tuple<sp<GraphicBuffer>, sp<Fence>>> buffersAndFences;
+    buffersAndFences.reserve(kUpdatedSize);
+    for (int i = 0; i < kUpdatedSize; i++) {
+        sp<GraphicBuffer> buffer;
+        sp<Fence> fence;
+        ASSERT_EQ(OK, surface->dequeueBuffer(&buffer, &fence));
+        ASSERT_EQ(OK, surface->queueBuffer(buffer, fence));
+
+        BufferItem item;
+        ASSERT_EQ(OK, consumer->acquireBuffer(&item, /*presentWhen*/ 0));
+        ASSERT_NE(item.mGraphicBuffer, nullptr);
+        buffersAndFences.push_back({item.mGraphicBuffer, item.mFence});
+    }
+
+    for (auto& [buffer, fence] : buffersAndFences) {
+        ASSERT_EQ(OK, consumer->releaseBuffer(buffer, fence));
     }
 }
 
@@ -421,6 +520,35 @@ TEST_F(BufferItemConsumerTest, Cache_Disconnect_FreesSlot) {
 
     buffer = nullptr;
     EXPECT_EQ(nullptr, weakBufferToDelete.promote());
+}
+
+TEST_F(BufferItemConsumerTest, ReleaseUntrackedBuffer) {
+    if (!com::android::graphics::libgui::flags::wb_surfacetexture()) {
+        GTEST_SKIP() << "Test requires wb_surfacetexture flag to be enabled";
+        return;
+    }
+
+    auto [consumer, surface] = BufferItemConsumer::create(kUsage, 3);
+
+    sp<SurfaceListener> listener = sp<StubSurfaceListener>::make();
+    ASSERT_EQ(OK, surface->connect(NATIVE_WINDOW_API_CPU, listener));
+
+    sp<GraphicBuffer> buffer;
+    sp<Fence> fence;
+    ASSERT_EQ(OK, surface->dequeueBuffer(&buffer, &fence));
+    ASSERT_EQ(OK, surface->queueBuffer(buffer, fence));
+
+    BufferItem item;
+    ASSERT_EQ(OK, consumer->acquireBuffer(&item, 0));
+    sp<GraphicBuffer> acquiredBuffer = item.mGraphicBuffer;
+
+    ASSERT_EQ(OK, consumer->releaseBuffer(item, item.mFence));
+    ASSERT_EQ(OK, surface->disconnect(NATIVE_WINDOW_API_CPU));
+
+    // The buffer is no longer tracked in consumer slots.
+    // Releasing an untracked buffer should return OK (no-op), consistent with
+    // ConsumerBase::releaseBufferLocked and BufferItem releaseBuffer.
+    EXPECT_EQ(OK, consumer->releaseBuffer(acquiredBuffer));
 }
 
 TEST_F(BufferItemConsumerTest, SetMaxAcquiredBufferCount_TriggersCallback) {
