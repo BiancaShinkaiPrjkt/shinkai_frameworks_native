@@ -40,6 +40,7 @@
 #include "PowerAdvisor/PowerAdvisor.h"
 
 using aidl::android::hardware::graphics::composer3::Capability;
+using aidl::android::hardware::graphics::composer3::Composition;
 using aidl::android::hardware::graphics::composer3::DisplayCapability;
 
 namespace android::compositionengine::impl {
@@ -280,6 +281,104 @@ bool Display::chooseCompositionStrategy(
         ALOGE("chooseCompositionStrategy failed for %s: %d (%s)", getName().c_str(), result,
               strerror(-result));
         return false;
+    }
+
+    // Guard against HWCs (e.g. QTI SDM under mixed dataspace such as DISPLAY_P3 + V0_SRGB)
+    // leaving a non-opaque DEVICE/SOLID_COLOR layer sandwiched between CLIENT layers.
+    // With a single client target, Output::composeSurfaces() skips CLEAR_CLIENT_TARGET for
+    // non-opaque layers, causing the upper GPU_TARGET pipe to occlude the sandwiched layer(s).
+    if (outChanges && outChanges->has_value()) {
+        const auto layers = getOutputLayersOrderedByZ();
+        const auto& changedTypes = (*outChanges)->changedTypes;
+
+        auto getEffectiveType = [&](const compositionengine::OutputLayer* layer,
+                                    HWC2::Layer* hwcLayer) {
+            if (const auto it = changedTypes.find(hwcLayer); it != changedTypes.end()) {
+                return static_cast<Composition>(it->second);
+            }
+            const auto& hwcState = layer->getState().hwc;
+            return hwcState && hwcState->hwcRequestedCompositionType != Composition::INVALID
+                    ? hwcState->hwcRequestedCompositionType
+                    : (hwcState ? hwcState->hwcCompositionType : Composition::CLIENT);
+        };
+
+        std::optional<size_t> firstClientIdx;
+        std::optional<size_t> lastClientIdx;
+        size_t idx = 0;
+        for (const auto* layer : layers) {
+            const size_t curIdx = idx++;
+            auto* hwcLayer = layer->getHwcLayer();
+            if (!hwcLayer) {
+                continue;
+            }
+            const auto& hwcState = layer->getState().hwc;
+            if (hwcState && hwcState->layerSkipped) {
+                continue;
+            }
+            if (getEffectiveType(layer, hwcLayer) == Composition::CLIENT) {
+                if (!firstClientIdx) {
+                    firstClientIdx = curIdx;
+                }
+                lastClientIdx = curIdx;
+            }
+        }
+
+        if (firstClientIdx && lastClientIdx && *firstClientIdx + 1 < *lastClientIdx) {
+            std::vector<HWC2::Layer*> forcedClientLayers;
+            idx = 0;
+            for (const auto* layer : layers) {
+                const size_t curIdx = idx++;
+                if (curIdx <= *firstClientIdx || curIdx >= *lastClientIdx) {
+                    continue;
+                }
+                auto* hwcLayer = layer->getHwcLayer();
+                if (!hwcLayer) {
+                    continue;
+                }
+                const auto& hwcState = layer->getState().hwc;
+                if (hwcState && hwcState->layerSkipped) {
+                    continue;
+                }
+                const auto effectiveType = getEffectiveType(layer, hwcLayer);
+                if (effectiveType != Composition::DEVICE &&
+                    effectiveType != Composition::SOLID_COLOR) {
+                    continue;
+                }
+                const auto* layerFEState = layer->getLayerFE().getCompositionState();
+                if (!layerFEState || layerFEState->isOpaque || layerFEState->hasProtectedContent) {
+                    continue;
+                }
+                if (hwcLayer->setCompositionType(Composition::CLIENT) == hal::Error::NONE) {
+                    forcedClientLayers.push_back(hwcLayer);
+                }
+            }
+
+            if (!forcedClientLayers.empty()) {
+                auto mergedChangedTypes = (*outChanges)->changedTypes;
+                std::optional<android::HWComposer::DeviceRequestedChanges> retryChanges;
+                if (status_t retryResult = hwc.getDeviceCompositionChanges(
+                            *halDisplayId, /*frameUsesClientComposition=*/true,
+                            getState().earliestPresentTime, getState().expectedPresentTime,
+                            getState().frameInterval, &retryChanges);
+                    retryResult == NO_ERROR && retryChanges.has_value()) {
+                    // Pass 1 already called acceptChanges() and forcedClientLayers were set to
+                    // CLIENT, so pass 2 only reports deltas from that state. Merge all changes so
+                    // Output::prepareFrame/prepareFrameAsync sees the full final state.
+                    for (auto* hwcLayer : forcedClientLayers) {
+                        mergedChangedTypes[hwcLayer] = Composition::CLIENT;
+                    }
+                    for (const auto& [hwcLayer, compType] : retryChanges->changedTypes) {
+                        mergedChangedTypes[hwcLayer] = compType;
+                    }
+                    retryChanges->changedTypes = std::move(mergedChangedTypes);
+                    *outChanges = std::move(retryChanges);
+                } else {
+                    ALOGE("chooseCompositionStrategy retry failed for %s: %d (%s)",
+                          getName().c_str(), retryResult, strerror(-retryResult));
+                    return false;
+                }
+            }
+        }
     }
 
     if (isPowerHintSessionEnabled()) {

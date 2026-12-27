@@ -146,6 +146,11 @@ struct OutputLayerCompositionState {
         aidl::android::hardware::graphics::composer3::Composition hwcCompositionType{
                 aidl::android::hardware::graphics::composer3::Composition::INVALID};
 
+        // The composition type requested to HWC in writeCompositionState() for this frame.
+        // Kept immutable during prepareFrameAsync() so worker threads can read it safely.
+        aidl::android::hardware::graphics::composer3::Composition hwcRequestedCompositionType{
+                aidl::android::hardware::graphics::composer3::Composition::INVALID};
+
         // The buffer cache for this layer. This is used to lower the
         // cost of sending reused buffers to the HWC.
         HwcBufferCache hwcBufferCache;
