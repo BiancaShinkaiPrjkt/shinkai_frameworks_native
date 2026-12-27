@@ -1102,6 +1102,8 @@ void OutputLayer::writeCompositionTypeToHWC(HWC2::Layer* hwcLayer,
         requestedCompositionType = Composition::CLIENT;
     }
 
+    outputDependentState.hwc->hwcRequestedCompositionType = requestedCompositionType;
+
     // Set the requested composition type with the HWC whenever it changes
     // We also resend the composition type when this layer was previously skipped, to ensure that
     // the composition type is up-to-date.
