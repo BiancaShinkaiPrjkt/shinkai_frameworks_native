@@ -1633,7 +1633,7 @@ std::vector<LayerFE::LayerSettings> Output::generateClientCompositionRequests(
         }
 
         disableBlursWholesale |=
-                layerFEState->sidebandStream != nullptr || layerFEState->hasProtectedContent;
+                layerFEState->sidebandStream != nullptr || layerFEState->hasProtectedContent.get();
         bool disableBlurForLayer = layer->getState().ignoreBlur || disableBlursWholesale;
 
         const bool clientComposition = layer->requiresClientComposition();
