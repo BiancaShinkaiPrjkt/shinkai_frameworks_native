@@ -346,7 +346,7 @@ bool Display::chooseCompositionStrategy(
                     continue;
                 }
                 const auto* layerFEState = layer->getLayerFE().getCompositionState();
-                if (!layerFEState || layerFEState->isOpaque || layerFEState->hasProtectedContent) {
+                if (!layerFEState || layerFEState->isOpaque || layerFEState->hasProtectedContent.get()) {
                     continue;
                 }
                 if (hwcLayer->setCompositionType(Composition::CLIENT) == hal::Error::NONE) {
@@ -360,7 +360,7 @@ bool Display::chooseCompositionStrategy(
                 if (status_t retryResult = hwc.getDeviceCompositionChanges(
                             *halDisplayId, /*frameUsesClientComposition=*/true,
                             getState().earliestPresentTime, getState().expectedPresentTime,
-                            getState().frameInterval, &retryChanges);
+                            getState().frameInterval, getState().vsyncId, &retryChanges);
                     retryResult == NO_ERROR && retryChanges.has_value()) {
                     // Pass 1 already called acceptChanges() and forcedClientLayers were set to
                     // CLIENT, so pass 2 only reports deltas from that state. Merge all changes so
